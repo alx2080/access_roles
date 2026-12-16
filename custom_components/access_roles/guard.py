@@ -47,7 +47,17 @@ ENTITY = {
     "camera/capabilities": READ,
     "camera/stream": READ,
     "camera/get_prefs": READ,
+    "camera/webrtc/offer": READ,
+    "camera/webrtc/candidate": READ,
+    "camera/webrtc/get_client_config": READ,
 }
+
+# Camera HTTP views: they check that a request is signed in (or carries the
+# camera's access token), not which user it is.
+CAMERA_VIEWS = ("CameraImageView", "CameraMjpegStream")
+# The camera media source (media-source://camera/<entity_id>) hands out stream
+# URLs and snapshots, whoever asks: media_source/*, media_player.play_media, ...
+CAMERA_MEDIA = ("async_resolve_media", "async_browse_media", "async_get_media_image")
 
 # What must be found when the component is loaded, else the guard is incomplete.
 EXPECTED = {
@@ -61,6 +71,18 @@ EXPECTED = {
 def restricted(user: Any) -> bool:
     """Whether the user may see only some entities."""
     return not user.is_admin and not user.permissions.access_all_entities(READ)
+
+
+def _caller() -> Any:
+    """The user of the WebSocket command or HTTP request being handled, if any."""
+    from homeassistant.components.http import KEY_HASS_USER, current_request  # noqa: PLC0415
+    from homeassistant.components.websocket_api import current_connection  # noqa: PLC0415
+
+    if (connection := current_connection.get()) is not None:
+        return connection.user
+    if (request := current_request.get()) is not None:
+        return request.get(KEY_HASS_USER)
+    return None
 
 
 def _deny(connection: Any, msg: dict[str, Any]) -> None:
@@ -133,6 +155,8 @@ class Guard:
                 if not getattr(value[0], "_access_roles", False):
                     handlers[command] = (self._wrap(command, value[0]), value[1])
         self._guard_logbook_rest()
+        self._guard_camera_views()
+        self._guard_camera_media()
 
     def _guard_logbook_rest(self) -> None:
         if "logbook" not in self.hass.config.components:
@@ -155,6 +179,68 @@ class Guard:
         guarded._access_roles = True  # type: ignore[attr-defined]  # noqa: SLF001
         rest_api.EventProcessor = guarded
 
+    def _guard_camera_views(self) -> None:
+        if "camera" not in self.hass.config.components:
+            return
+        from aiohttp import web  # noqa: PLC0415
+        from homeassistant.components import camera  # noqa: PLC0415
+        from homeassistant.components.http import KEY_HASS_USER  # noqa: PLC0415
+
+        # The views are registered before this runs and keep their bound get();
+        # get() looks up handle() on every request, so that is what is wrapped.
+        for name in CAMERA_VIEWS:
+            view = getattr(camera, name, None)
+            original = getattr(view, "handle", None)
+            if original is None or getattr(original, "_access_roles", False):
+                continue
+
+            def wrap(original: Callable[..., Any]) -> Callable[..., Any]:
+                async def guarded(self: Any, request: Any, cam: Any) -> Any:
+                    # A request with only the camera's access token has no user:
+                    # the token is in the camera's state, which a restricted
+                    # user cannot read. 403, not 401: 401 counts toward IP bans.
+                    user = request.get(KEY_HASS_USER)
+                    if (user is not None and restricted(user)
+                            and not user.permissions.check_entity(cam.entity_id, READ)):
+                        raise web.HTTPForbidden
+                    return await original(self, request, cam)
+
+                guarded._access_roles = True  # type: ignore[attr-defined]  # noqa: SLF001
+                return guarded
+
+            view.handle = wrap(original)
+
+    def _guard_camera_media(self) -> None:
+        if not {"camera", "media_source"} <= self.hass.config.components:
+            return
+        from homeassistant.components.camera import media_source  # noqa: PLC0415
+
+        source = getattr(media_source, "CameraMediaSource", None)
+        for name in CAMERA_MEDIA:
+            original = getattr(source, name, None)
+            if original is None or getattr(original, "_access_roles", False):
+                continue
+
+            def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
+                async def guarded(self: Any, item: Any) -> Any:
+                    # No user (automations, voice satellites): not limited.
+                    user = _caller()
+                    if user is None or not restricted(user):
+                        return await original(self, item)
+                    if name != "async_browse_media":
+                        if not user.permissions.check_entity(item.identifier or "", READ):
+                            raise Unauthorized
+                        return await original(self, item)
+                    result = await original(self, item)
+                    result.children = [c for c in result.children or []
+                                       if user.permissions.check_entity(c.identifier or "", READ)]
+                    return result
+
+                guarded._access_roles = True  # type: ignore[attr-defined]  # noqa: SLF001
+                return guarded
+
+            setattr(source, name, wrap(name, original))
+
     def missing(self) -> list[str]:
         """Protections that should be there but are not."""
         handlers = self.hass.data.get("websocket_api")
@@ -170,6 +256,19 @@ class Guard:
 
             if not getattr(getattr(rest_api, "EventProcessor", None), "_access_roles", False):
                 out.append("/api/logbook")
+        if "camera" in self.hass.config.components:
+            from homeassistant.components import camera  # noqa: PLC0415
+
+            if not all(getattr(getattr(getattr(camera, name, None), "handle", None), "_access_roles", False)
+                       for name in CAMERA_VIEWS):
+                out.append("/api/camera_proxy")
+        if {"camera", "media_source"} <= self.hass.config.components:
+            from homeassistant.components.camera import media_source  # noqa: PLC0415
+
+            source = getattr(media_source, "CameraMediaSource", None)
+            if not all(getattr(getattr(source, name, None), "_access_roles", False)
+                       for name in CAMERA_MEDIA[:2]):
+                out.append("media-source://camera")
         return out
 
 
