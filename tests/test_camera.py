@@ -13,7 +13,8 @@ from homeassistant.components import media_source
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.components.media_player import MediaPlayerEntity, MediaPlayerEntityFeature
 from homeassistant.components.media_player.const import DATA_COMPONENT as PLAYERS
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
+from homeassistant.exceptions import Unauthorized
 from homeassistant.setup import async_setup_component
 
 from custom_components.access_roles.const import (
@@ -197,6 +198,37 @@ async def test_play_media(hass: HomeAssistant, setup, hass_ws_client, hass_acces
     # Without a user (automations, voice satellites) nothing changes.
     url = (await media_source.async_resolve_media(hass, f"media-source://camera/{DENIED}", None)).url
     assert url.startswith(f"/api/camera_proxy_stream/{DENIED}")
+
+
+async def test_play_media_context(hass: HomeAssistant, setup) -> None:
+    """Service calls without a WebSocket connection or request: the call's context decides."""
+    async def play(context: Context, entity_id: str) -> None:
+        await hass.services.async_call(
+            "media_player", "play_media",
+            {"entity_id": PLAYER, "media_content_id": f"media-source://camera/{entity_id}",
+             "media_content_type": "video"}, blocking=True, context=context)
+
+    FakePlayer.played.clear()
+    kid = Context(user_id=setup["kid"].id)
+    with pytest.raises(Unauthorized):
+        await play(kid, DENIED)
+    assert FakePlayer.played == []
+    await play(kid, ALLOWED)
+    # No user anywhere (an automation): unchanged.
+    await play(Context(), DENIED)
+    assert [u.split("?")[0] for u in FakePlayer.played] == [
+        f"/api/camera_proxy_stream/{ALLOWED}", f"/api/camera_proxy_stream/{DENIED}"]
+
+
+async def test_unknown_context_user(hass: HomeAssistant, setup) -> None:
+    """A context user that cannot be looked up is refused, not treated as no user."""
+    player = hass.data[PLAYERS].get_entity(PLAYER)
+    player.async_set_context(Context(user_id="0123456789abcdef"))
+    with pytest.raises(Unauthorized):
+        await media_source.async_resolve_media(hass, f"media-source://camera/{ALLOWED}", PLAYER)
+    # The same call for a context without a user goes through.
+    player.async_set_context(Context())
+    await media_source.async_resolve_media(hass, f"media-source://camera/{DENIED}", PLAYER)
 
 
 async def test_nothing_missing(hass: HomeAssistant, setup) -> None:

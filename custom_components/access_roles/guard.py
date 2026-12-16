@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import logging
+import time
 from typing import Any
 
 from homeassistant.const import EVENT_COMPONENT_LOADED, EVENT_HOMEASSISTANT_STARTED
@@ -73,16 +74,36 @@ def restricted(user: Any) -> bool:
     return not user.is_admin and not user.permissions.access_all_entities(READ)
 
 
-def _caller() -> Any:
-    """The user of the WebSocket command or HTTP request being handled, if any."""
-    from homeassistant.components.http import KEY_HASS_USER, current_request  # noqa: PLC0415
-    from homeassistant.components.websocket_api import current_connection  # noqa: PLC0415
+async def _callers(hass: Any, item: Any) -> list[Any]:
+    """Users a media source item is used for; Unauthorized if one is unknown.
 
+    The user of the WebSocket command or HTTP request being handled, and the
+    user of the service call (media_player.play_media, ...) that set the target
+    player's context. No user at all: an automation, a voice satellite, ...
+    """
+    from homeassistant.components.http import KEY_HASS_USER, current_request  # noqa: PLC0415
+    from homeassistant.components.media_player.const import DATA_COMPONENT  # noqa: PLC0415
+    from homeassistant.components.websocket_api import current_connection  # noqa: PLC0415
+    from homeassistant.helpers.entity import CONTEXT_RECENT_TIME_SECONDS  # noqa: PLC0415
+
+    users = []
     if (connection := current_connection.get()) is not None:
-        return connection.user
-    if (request := current_request.get()) is not None:
-        return request.get(KEY_HASS_USER)
-    return None
+        users.append(connection.user)
+    elif (request := current_request.get()) is not None and request.get(KEY_HASS_USER) is not None:
+        users.append(request[KEY_HASS_USER])
+    player = getattr(item, "target_media_player", None)
+    players = hass.data.get(DATA_COMPONENT)
+    entity = players.get_entity(player) if player and players is not None else None
+    # An entity service call sets the entity's context; Home Assistant itself
+    # treats it as current for CONTEXT_RECENT_TIME_SECONDS.
+    context = getattr(entity, "_context", None)
+    context_set = getattr(entity, "_context_set", None)
+    if (context is not None and context.user_id and context_set is not None
+            and time.time() - context_set <= CONTEXT_RECENT_TIME_SECONDS):
+        if (user := await hass.auth.async_get_user(context.user_id)) is None:
+            raise Unauthorized  # a user we cannot check: fail closed
+        users.append(user)
+    return users
 
 
 def _deny(connection: Any, msg: dict[str, Any]) -> None:
@@ -223,17 +244,20 @@ class Guard:
 
             def wrap(name: str, original: Callable[..., Any]) -> Callable[..., Any]:
                 async def guarded(self: Any, item: Any) -> Any:
-                    # No user (automations, voice satellites): not limited.
-                    user = _caller()
-                    if user is None or not restricted(user):
+                    # No restricted user (admins, automations, ...): not limited.
+                    users = [u for u in await _callers(self.hass, item) if restricted(u)]
+                    if not users:
                         return await original(self, item)
+
+                    def allowed(entity_id: str | None) -> bool:
+                        return all(u.permissions.check_entity(entity_id or "", READ) for u in users)
+
                     if name != "async_browse_media":
-                        if not user.permissions.check_entity(item.identifier or "", READ):
+                        if not allowed(item.identifier):
                             raise Unauthorized
                         return await original(self, item)
                     result = await original(self, item)
-                    result.children = [c for c in result.children or []
-                                       if user.permissions.check_entity(c.identifier or "", READ)]
+                    result.children = [c for c in result.children or [] if allowed(c.identifier)]
                     return result
 
                 guarded._access_roles = True  # type: ignore[attr-defined]  # noqa: SLF001
