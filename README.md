@@ -59,7 +59,7 @@ The Home Assistant 2026.11.2 core checks permissions for states, history and ent
 | logbook: WebSocket and `/api/logbook` | refused |
 | statistics (`recorder/*`) | allowed entities only, lists are empty |
 | energy statistics | refused |
-| to-do lists, weather forecast, cameras (WebSocket) | allowed entities only |
+| to-do lists, weather forecast, cameras (WebSocket, `media_source`, `/api/camera_proxy*`) | allowed entities only |
 
 That is why **Activity and template-based cards** (for example Markdown) **do not work** for restricted users. Administrators and ordinary users without a role are not affected.
 
@@ -69,7 +69,7 @@ If one of these logbook, statistics or template entry points cannot be closed on
 
 > **This does not protect confidential data.** A known list of commands is closed. The integration does not know about commands of other integrations or of newer Home Assistant versions.
 
-- **Not closed:** the Assist voice assistant (it sees entities exposed to it in the settings), HTTP links of cameras, names in the device and entity registries, commands of third-party integrations.
+- **Not closed:** the Assist voice assistant (it sees entities exposed to it in the settings), names in the device and entity registries, commands of third-party integrations.
 - **Actions without an entity** (`mqtt.publish`, notifications and so on) are not limited by entity permissions.
 - **The first seconds after Home Assistant starts:** a subscription opened before the integration has loaded stays until it reconnects.
 - **Dashboards are not hidden automatically.** Cards of entities that are not allowed show that the entity is unavailable.
